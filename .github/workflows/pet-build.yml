@@ -1,0 +1,29 @@
+name: Build Maine Coon desktop pet
+on:
+  push:
+    branches: [maine-coon-pet]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile Windows desktop pet
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (!(Test-Path $csc)) { throw 'C# compiler not found' }
+          & $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /out:out/MaineCoonPet.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /resource:assets/kitten.png,kitten.png Pet.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash out/MaineCoonPet.exe -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MaineCoonPet-x64
+          path: out/MaineCoonPet.exe
+          if-no-files-found: error
