@@ -19,18 +19,18 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
           if (!(Test-Path $csc)) { throw 'C# compiler not found' }
-          & $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /out:out/MaineCoonPet-v3.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /resource:assets/kitten.png,kitten.png /resource:assets/kitten-extra.png,kitten-extra.png /resource:assets/kitten-motion.png,kitten-motion.png Pet.cs
+          & $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /out:out/MaineCoonPet-v4.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /resource:assets/kitten.png,kitten.png /resource:assets/kitten-extra.png,kitten-extra.png /resource:assets/kitten-motion.png,kitten-motion.png /resource:assets/kitten-food.png,kitten-food.png Pet.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-FileHash out/MaineCoonPet-v3.exe -Algorithm SHA256 | Format-List
-      - name: Verify movement dynamics and transparent sprite rendering
+          Get-FileHash out/MaineCoonPet-v4.exe -Algorithm SHA256 | Format-List
+      - name: Verify movement, feeding, perch timing and transparent sprite rendering
         shell: pwsh
         run: |
-          $process = Start-Process -FilePath (Resolve-Path out/MaineCoonPet-v3.exe) -ArgumentList '--self-test', 'out/pet-preview.png' -Wait -PassThru
+          $process = Start-Process -FilePath (Resolve-Path out/MaineCoonPet-v4.exe) -ArgumentList '--self-test', 'out/pet-preview.png' -Wait -PassThru
           if ($process.ExitCode -ne 0 -or !(Test-Path out/pet-preview.png)) { throw 'Sprite rendering self-test failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: MaineCoonPet-v3-x64
+          name: MaineCoonPet-v4-x64
           path: |
-            out/MaineCoonPet-v3.exe
+            out/MaineCoonPet-v4.exe
             out/pet-preview.png
           if-no-files-found: error
