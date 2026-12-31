@@ -271,6 +271,7 @@ namespace MaineCoonPet {
         readonly SpriteAtlas atlas=new SpriteAtlas();
         readonly MotionBank animationBank=new MotionBank();
         readonly AnimationPlayer player=new AnimationPlayer();
+        readonly StableHeading heading=new StableHeading();
         readonly Random random=new Random();
         readonly ChaseMotion chase=new ChaseMotion();
         readonly Stopwatch clock=Stopwatch.StartNew();
@@ -297,14 +298,15 @@ namespace MaineCoonPet {
         readonly System.Collections.Generic.List<ToolStripMenuItem> perchChoices=new System.Collections.Generic.List<ToolStripMenuItem>();
         bool chaseEnabled=true;
         double x,y;
-        double walkDistance, lastRender, visualFacing=1;
+        double walkDistance,lastGaitDistance,nextStepAt;
+        int gaitFrame=12;
         Point previousCursor;
         double cursorMovedAt=-100,mouseTravel;
         int petSize=184, dir=1;
         bool roam=true, dragging=false, moved=false, hidden=false, closing=false;
         Point pressMouse, pressWindow;
         double Now {get{return clock.Elapsed.TotalSeconds;}}
-        int SurfaceSize {get{return petSize+64;}}
+        int SurfaceSize {get{return petSize+96;}}
 
         public PetWindow() {
             Text="奶油緬因貓";
@@ -382,7 +384,7 @@ namespace MaineCoonPet {
         }
         [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
         void ResizePet(int size) {
-            double foot=y+SurfaceSize;petSize=size;Size=new Size(SurfaceSize,SurfaceSize);y=foot-SurfaceSize;Rectangle r;if(resting){if(WindowBounds(perchWindow,out r))PositionPerch(r);else PositionGroundRest();}else Clamp();Render();
+            double foot=y+SurfaceSize,center=x+SurfaceSize/2.0;petSize=size;Size=new Size(SurfaceSize,SurfaceSize);x=center-SurfaceSize/2.0;y=foot-SurfaceSize;Rectangle r;if(resting){if(WindowBounds(perchWindow,out r))PositionPerch(r);else PositionGroundRest();}else Clamp();Render();
         }
         void ToggleVisibility(){
             hidden=!hidden;visibilityItem.Text=hidden?"顯示小貓":"隱藏小貓";
@@ -393,7 +395,7 @@ namespace MaineCoonPet {
             if(next==Pose.Walk&&pose!=Pose.Walk)walkDistance=0;
             pose=next;pendingDuration=duration;since=Now;until=double.PositiveInfinity;
             entryPending=true;
-            player.Request(EntryFrame(next),Now,next==Pose.Held?0.085:0.19);
+            player.Request(EntryFrame(next),Now,next==Pose.Held?0.075:next==Pose.Sleep||next==Pose.Perch?0.16:0.135);
             if(player.Ready)BeginAction();
             Render();
         }
@@ -408,6 +410,7 @@ namespace MaineCoonPet {
         void BeginAction(){
             entryPending=false;since=Now;until=since+pendingDuration;
             if(pose==Pose.Walk)walkDistance=0;
+            gaitFrame=12;lastGaitDistance=0;nextStepAt=Now;
             if(pose==Pose.Chase){Point c=Cursor.Position;chase.Start(c.X,c.Y,dir);}
             if(pose==Pose.Perch&&resting)until=perchUntil;
         }
@@ -429,7 +432,7 @@ namespace MaineCoonPet {
         void TryPetHead(Point m,double now){
             if(!hoverEnabled||wandMode||dragging||hidden||menu.Visible)return;
             float px=m.X-(float)x,py=m.Y-(float)y;
-            double hx=drawnCat.Left+drawnCat.Width*(dir>=0?0.68:0.32),hy=drawnCat.Top+drawnCat.Height*0.29;
+            double hx=drawnCat.Left+drawnCat.Width*(heading.Facing>=0?0.68:0.32),hy=drawnCat.Top+drawnCat.Height*0.29;
             double d=Math.Sqrt((px-hx)*(px-hx)+(py-hy)*(py-hy));
             double radius=Math.Max(24,petSize*0.31);
             if(d>radius+18){hoverLatch=false;hoverSince=-1;return;}
@@ -497,10 +500,10 @@ namespace MaineCoonPet {
         }
         void PositionPerch(Rectangle r){
             var a=Screen.FromRectangle(r).WorkingArea;
-            double margin=petSize*(pose==Pose.Feed?0.51:0.42),center=Math.Max(r.Left+margin,Math.Min(r.Right-margin,r.Left+r.Width*perchRatio));
+            double margin=petSize*0.51,center=Math.Max(r.Left+margin,Math.Min(r.Right-margin,r.Left+r.Width*perchRatio));
             center=Math.Max(a.Left+margin,Math.Min(a.Right-margin,center));
             double catH=atlas.Frames[10].Bounds.Height*petSize/(double)Math.Max(atlas.CellWidth,atlas.CellHeight);
-            restTargetX=center-SurfaceSize/2.0;restTargetY=r.Top-SurfaceSize+12+(pose==Pose.Perch?catH*0.23:0);
+            restTargetX=center-SurfaceSize/2.0;restTargetY=r.Top-SurfaceSize+12+catH*0.20;
             restPositionReady=true;
         }
         void PositionGroundRest(){
@@ -627,10 +630,28 @@ namespace MaineCoonPet {
                 if(x<area.Left-20){x=area.Left-20;dir=1;}
                 if(x>area.Right-z+20){x=area.Right-z+20;dir=-1;}
             }
-            if(!entryPending){
-                int desired=Frame(Math.Max(0,Now-since));
-                double speed=pose==Pose.Walk||pose==Pose.Chase?0.09:pose==Pose.Feed?0.13:0.15;
-                player.Request(desired,Now,speed);
+            // Finish each visible step before asking for another. Never scrub the
+            // sequence back and forth as cursor velocity or distance fluctuates.
+            if(!entryPending&&player.Ready){
+                bool gait=pose==Pose.Walk||(pose==Pose.Chase&&chase.Phase==ChasePhase.Trot&&chase.Speed>=10);
+                if(gait){
+                    double distance=pose==Pose.Walk?walkDistance:chase.Distance;
+                    if(player.Current<12||player.Current>15){
+                        gaitFrame=12;lastGaitDistance=distance;nextStepAt=Now+0.11;
+                        player.Request(12,Now,0.10);
+                    }else {
+                        gaitFrame=player.Current;
+                        if(distance-lastGaitDistance>=petSize*0.065&&Now>=nextStepAt){
+                            gaitFrame=12+(gaitFrame-12+1)%4;lastGaitDistance=distance;
+                            nextStepAt=Now+(pose==Pose.Walk?0.13:0.095);
+                            player.Request(gaitFrame,Now,pose==Pose.Walk?0.13:0.10);
+                        }
+                    }
+                }else{
+                    int desired=Frame(Math.Max(0,Now-since));
+                    double speed=pose==Pose.Chase?0.10:pose==Pose.Feed?0.12:0.135;
+                    player.Request(desired,Now,speed);
+                }
             }
             Render();
         }
@@ -665,37 +686,22 @@ namespace MaineCoonPet {
                 g.CompositingMode=CompositingMode.SourceCopy;g.Clear(Color.Transparent);
                 g.CompositingMode=CompositingMode.SourceOver;g.SmoothingMode=SmoothingMode.AntiAlias;
                 g.InterpolationMode=InterpolationMode.HighQualityBicubic;g.PixelOffsetMode=PixelOffsetMode.HighQuality;
-                double now=Now,rd=Math.Max(0,Math.Min(0.1,now-lastRender));lastRender=now;
+                double now=Now;
                 player.Advance(now);
                 var image=animationBank.Get(player.From,player.To,player.Progress(now));
-                double turn=rd*7.5;
-                if(pose==Pose.Held)visualFacing+=Math.Max(-turn,Math.Min(turn,1-visualFacing));
-                else visualFacing+=Math.Max(-turn,Math.Min(turn,dir-visualFacing));
-                bool walking=!entryPending&&(pose==Pose.Walk||(pose==Pose.Chase&&chase.Phase==ChasePhase.Trot));
-                double stride=pose==Pose.Chase?chase.Distance:walkDistance;
-                double gait=stride/(petSize*0.27)*2*Math.PI;
-                double activity=pose==Pose.Chase?Math.Min(1,chase.Speed/100):0.65;
-                double breath=pose==Pose.Sleep||pose==Pose.Perch?0.010*Math.Sin(now*2.0):0.009*Math.Sin(now*3.0);
-                double sy=1+breath,sx=1,bop=0,tilt=0;
-                if(walking){bop=Math.Abs(Math.Sin(gait))*2.0*activity;sy*=1+0.012*Math.Sin(gait*2)*activity;}
-                if(!entryPending){
-                    if(pose==Pose.Belly)tilt=Math.Sin(now*3.1)*1.8;
-                    if(pose==Pose.Petting)tilt=Math.Sin(now*2.5)*1.1;
-                    if(pose==Pose.Feed&&elapsed>=0.70&&elapsed<5.0)sy*=1+0.004*Math.Sin(elapsed*13);
-                    if(pose==Pose.Held)bop=4;
-                }
-                // All baked frames share one foot anchor and one canvas; avoid bounding-box jumps.
-                float stageW=(float)(petSize*sx*Math.Max(0.62,Math.Abs(visualFacing))),stageH=(float)(petSize*sy);
-                float stageX=(z-stageW)/2,stageY=z-12-stageH+(stageH*8/MotionBank.Size)-(float)bop;
+                // Fixed square transformation with exact same x/y scale; the only
+                // orientation change is a full-width horizontal mirror at a pose boundary.
+                heading.Update(pose==Pose.Held?1:dir,now,player.Ready||player.Progress(now)<0.12);
+                var stage=StableScale.Stage(petSize,z);
+                float stageX=stage.X,stageY=stage.Y,stageW=stage.Width,stageH=stage.Height;
                 var bounds=image.Bounds;float u=stageW/MotionBank.Size,v=stageH/MotionBank.Size;
-                float catLeft=visualFacing<0?stageX+(MotionBank.Size-bounds.Right)*u:stageX+bounds.Left*u;
+                float catLeft=heading.Facing<0?stageX+(MotionBank.Size-bounds.Right)*u:stageX+bounds.Left*u;
                 float top=stageY+bounds.Top*v;
                 drawnCat=new RectangleF(catLeft,top,bounds.Width*u,bounds.Height*v);
-                float cx=z/2f,cy=stageY+stageH*0.88f;
-                g.TranslateTransform(cx,cy);
-                if(tilt!=0)g.RotateTransform((float)tilt);
-                if(visualFacing<0)g.ScaleTransform(-1,1);
-                g.DrawImage(image.Bitmap,new RectangleF(stageX-cx,stageY-cy,stageW,stageH));
+                float cx=z/2f;
+                g.TranslateTransform(cx,0);
+                if(heading.Facing<0)g.ScaleTransform(-1,1);
+                g.DrawImage(image.Bitmap,new RectangleF(stageX-cx,stageY,stageW,stageH));
                 g.ResetTransform();
                 if(!entryPending&&(pose==Pose.Happy||pose==Pose.Petting||pose==Pose.Belly||(pose==Pose.Feed&&CompanionTiming.Satisfied(elapsed)))){
                     for(int i=0;i<3;i++){

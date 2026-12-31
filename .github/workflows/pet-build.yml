@@ -21,7 +21,7 @@ jobs:
           $resources=@('/resource:assets/kitten.png,kitten.png','/resource:assets/kitten-extra.png,kitten-extra.png','/resource:assets/kitten-motion.png,kitten-motion.png','/resource:assets/kitten-food.png,kitten-food.png','/resource:assets/kitten-transition-a.png,kitten-transition-a.png','/resource:assets/kitten-transition-b.png,kitten-transition-b.png')
           & $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /out:out/baker.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll @resources Pet.cs Motion.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Bake motion-compensated intermediate frames
+      - name: Calibrate intact pose frames to fixed physical scale
         shell: pwsh
         run: |
           $process = Start-Process -FilePath (Resolve-Path out/baker.exe) -ArgumentList '--bake', 'out/motion.bin' -Wait -PassThru
@@ -32,18 +32,18 @@ jobs:
         run: |
           $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
           $resources=@('/resource:assets/kitten.png,kitten.png','/resource:assets/kitten-extra.png,kitten-extra.png','/resource:assets/kitten-motion.png,kitten-motion.png','/resource:assets/kitten-food.png,kitten-food.png','/resource:assets/kitten-transition-a.png,kitten-transition-a.png','/resource:assets/kitten-transition-b.png,kitten-transition-b.png','/resource:out/motion.bin,motion.bin')
-          & $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /out:out/MaineCoonPet-v5.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll @resources Pet.cs Motion.cs
+          & $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /out:out/MaineCoonPet-v6.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll @resources Pet.cs Motion.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-FileHash out/MaineCoonPet-v5.exe -Algorithm SHA256 | Format-List
-      - name: Verify pose routes, inbetweens, feeding and pursuit
+          Get-FileHash out/MaineCoonPet-v6.exe -Algorithm SHA256 | Format-List
+      - name: Verify fixed scale, stable heading, pose routes, feeding and pursuit
         shell: pwsh
         run: |
-          $process = Start-Process -FilePath (Resolve-Path out/MaineCoonPet-v5.exe) -ArgumentList '--self-test', 'out/pet-preview.png' -Wait -PassThru
+          $process = Start-Process -FilePath (Resolve-Path out/MaineCoonPet-v6.exe) -ArgumentList '--self-test', 'out/pet-preview.png' -Wait -PassThru
           if ($process.ExitCode -ne 0 -or !(Test-Path out/pet-preview.png)) { if(Test-Path out/pet-preview.png.error.txt){Get-Content out/pet-preview.png.error.txt}; throw 'Animation self-test failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: MaineCoonPet-v5-x64
+          name: MaineCoonPet-v6-x64
           path: |
-            out/MaineCoonPet-v5.exe
+            out/MaineCoonPet-v6.exe
             out/pet-preview.png
           if-no-files-found: error
