@@ -2,6 +2,7 @@
 //!
 //! The shape is five numbers in one property set. Springs run on those numbers inside the
 //! compositor, and everything else is an expression of them, so no part can lag behind another.
+use crate::cat::{CatStyle, CatTrim};
 use crate::effect::Effect;
 use crate::gfx::Gfx;
 use smooth_motion::{Animated, Spring};
@@ -118,6 +119,8 @@ pub struct Glass {
     fade_until: Cell<Option<Instant>>,
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
+    cat: RefCell<Option<CatTrim>>,
+    cat_backdrop: Cell<(bool, bool)>,
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
@@ -197,6 +200,8 @@ impl Glass {
             lifted: Cell::new((0.0, 0.0)),
             fade_until: Cell::new(None),
             frost: RefCell::new(None),
+            cat: RefCell::new(None),
+            cat_backdrop: Cell::new((false, false)),
         })
     }
 
@@ -219,6 +224,7 @@ impl Glass {
 
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
         let c = &self.gfx.compositor;
+        self.cat_backdrop.set((matches!(&s.backdrop, Backdrop::Solid), matches!(&s.backdrop, Backdrop::Live)));
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
@@ -277,6 +283,32 @@ impl Glass {
         let (r, (dx, dy)) = (s.shadow_reach, s.shadow_drop);
         self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {}, g.py - g.h * g.ay - {}, 0)", r - dx, r - dy)))?)?;
         self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
+    }
+
+    /// Add a single visual pair of ears and a tail to an island, never to its buttons.
+    /// Decorations are optional; if their device fails, the original glass still works.
+    pub fn cat_trim(&self, spec: Option<(f32, bool, bool)>, palette: &Palette) -> Result<()> {
+        let mut slot = self.cat.borrow_mut();
+        let Some((scale, cute, flip)) = spec else {
+            if let Some(cat) = slot.take() {
+                self.root.Children()?.Remove(&cat.root)?;
+            }
+            return Ok(());
+        };
+        let (solid, live) = self.cat_backdrop.get();
+        let style = CatStyle { scale, cute, flip, palette: *palette, solid, live };
+        if slot.as_ref().is_some_and(|cat| cat.style == style && !cat.stale(&self.gfx)) {
+            return Ok(());
+        }
+        let brush = self.backdrop.Brush().ok();
+        let cat = CatTrim::new(&self.gfx, style, &self.props, brush.as_ref())?;
+        cat.root.SetOpacity(if self.bare.get() { 0.0 } else { 1.0 })?;
+        if let Some(old) = slot.take() {
+            self.root.Children()?.Remove(&old.root)?;
+        }
+        self.root.Children()?.InsertAbove(&cat.root, &self.shadow)?;
+        *slot = Some(cat);
+        Ok(())
     }
 
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
@@ -383,7 +415,11 @@ impl Glass {
             return Ok(());
         }
         let parts: [Visual; 4] = [self.shadow.cast()?, self.backdrop.cast()?, self.tint.cast()?, self.rim.cast()?];
-        parts.iter().try_for_each(|v| fade(v, None, if on { 0.0 } else { 1.0 }, time, Duration::ZERO))
+        parts.iter().try_for_each(|v| fade(v, None, if on { 0.0 } else { 1.0 }, time, Duration::ZERO))?;
+        if let Some(cat) = &*self.cat.borrow() {
+            fade(&cat.root, None, if on { 0.0 } else { 1.0 }, time, Duration::ZERO)?;
+        }
+        Ok(())
     }
     /// It ends where windows begin, so it throws no shadow on them.
     pub fn flat(&self) -> Result<()> {

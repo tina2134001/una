@@ -450,6 +450,27 @@ impl<'a> Painter<'a> {
             Some(g)
         }
     }
+    /// A small closed freeform outline for the decorative cat trim. Each tuple is a cubic segment.
+    pub(crate) fn cat_outline(&self, start: (f32, f32), curves: &[[(f32, f32); 3]], fill: Color, rim: Color) {
+        let point = |(x, y)| v2(self.at_x(x), y);
+        let g = self.path(|s| unsafe {
+            s.BeginFigure(point(start), D2D1_FIGURE_BEGIN_FILLED);
+            for &[a, b, c] in curves {
+                s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: point(a), point2: point(b), point3: point(c) });
+            }
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        if let Some(g) = g {
+            if let Some(b) = self.brush(fill) {
+                unsafe { self.dc.FillGeometry(&g, &b, None) }
+            }
+            if rim.a > 0.0 {
+                if let Some(b) = self.brush(rim) {
+                    unsafe { self.dc.DrawGeometry(&g, &b, 0.8, &self.gfx.shared.round) }
+                }
+            }
+        }
+    }
     /// An arc from twelve o'clock, clockwise; `from` and `to` in 0..=1.
     #[allow(clippy::too_many_arguments)]
     pub fn arc(&self, x: f32, y: f32, radius: f32, width: f32, from: f32, to: f32, col: Color) {
