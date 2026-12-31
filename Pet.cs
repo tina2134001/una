@@ -11,7 +11,12 @@ using System.Windows.Forms;
 namespace MaineCoonPet {
     static class Program {
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
-        [STAThread] static void Main() {
+        [STAThread] static void Main(string[] args) {
+            if (args.Length == 2 && args[0] == "--self-test") {
+                try { using(var atlas=new SpriteAtlas()) atlas.WritePreview(args[1]); }
+                catch { Environment.Exit(2); }
+                return;
+            }
             bool fresh;
             using (var instance = new Mutex(true, @"Local\MaineCoonPet-v1", out fresh)) {
                 if (!fresh) return;
@@ -98,6 +103,24 @@ namespace MaineCoonPet {
         static void Visit(int i,int label,int[] labels,int[] queue,ref int tail,byte[] bytes,int stride,int w) {
             if(labels[i]!=0 || bytes[(i/w)*stride+(i%w)*4+3]<105) return;
             labels[i]=label;queue[tail++]=i;
+        }
+        public void WritePreview(string path) {
+            // Verify image decoding, all eight isolated silhouettes, and alpha compositing
+            // without creating a window or touching the interactive desktop.
+            using(var preview=new Bitmap(800,400,PixelFormat.Format32bppArgb)) {
+                using(var g=Graphics.FromImage(preview)) {
+                    g.Clear(Color.Transparent);g.InterpolationMode=InterpolationMode.HighQualityBicubic;
+                    for(int i=0;i<Frames.Length;i++) {
+                        var f=Frames[i];
+                        if(f.Bounds.Width<50||f.Bounds.Height<50||f.Image.GetPixel(0,0).A>0)
+                            throw new InvalidOperationException("Invalid sprite silhouette");
+                        float k=170f/Math.Max(CellWidth,CellHeight);
+                        float w=f.Bounds.Width*k,h=f.Bounds.Height*k;
+                        g.DrawImage(f.Image,new RectangleF((i%4)*200+(200-w)/2,(i/4)*200+185-h,w,h),f.Bounds,GraphicsUnit.Pixel);
+                    }
+                }
+                preview.Save(path,ImageFormat.Png);
+            }
         }
         public void Dispose() {foreach(var f in Frames) if(f!=null) f.Dispose();}
     }
@@ -193,7 +216,8 @@ namespace MaineCoonPet {
             if(e.Button!=MouseButtons.Left)return;
             dragging=true;moved=false;pressMouse=Cursor.Position;pressWindow=new Point((int)x,(int)y);Capture=true;
         }
-        void Moved(object s,MouseEventArgs e){
+        void Moved(object s,MouseEventArgs e){ UpdateDrag(); }
+        void UpdateDrag(){
             if(!dragging)return;var now=Cursor.Position;
             int dx=now.X-pressMouse.X,dy=now.Y-pressMouse.Y;
             if(!moved && Math.Abs(dx)+Math.Abs(dy)<5)return;
@@ -201,7 +225,10 @@ namespace MaineCoonPet {
             x=pressWindow.X+dx;y=pressWindow.Y+dy;Clamp();Render();
         }
         void Released(object s,MouseEventArgs e) {
-            if(e.Button!=MouseButtons.Left || !dragging)return;
+            if(e.Button==MouseButtons.Left) FinishDrag();
+        }
+        void FinishDrag(){
+            if(!dragging)return;
             dragging=false;Capture=false;
             if(moved){SetPose(Pose.Sit,3);}
             else Pet();
@@ -215,6 +242,12 @@ namespace MaineCoonPet {
         void Tick(){
             if(closing||hidden)return;
             double now=Now,dt=Math.Min(0.1,Math.Max(0,now-lastTick));lastTick=now;
+            // A no-activate layered window can lose mouse capture on another window.
+            // Poll only while the user is actively holding the cat so releasing always works.
+            if(dragging){
+                if((Control.MouseButtons & MouseButtons.Left)!=0) UpdateDrag();
+                else FinishDrag();
+            }
             if(!dragging && now>=until){
                 if(pose==Pose.Walk || pose==Pose.Happy || pose==Pose.Stretch || pose==Pose.Sleep){SetPose(Pose.Sit,2.5+random.NextDouble()*4);}
                 else if(roam){

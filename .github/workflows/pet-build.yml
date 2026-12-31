@@ -22,8 +22,15 @@ jobs:
           & $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /out:out/MaineCoonPet.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /resource:assets/kitten.png,kitten.png Pet.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-FileHash out/MaineCoonPet.exe -Algorithm SHA256 | Format-List
+      - name: Verify transparent sprite rendering
+        shell: pwsh
+        run: |
+          $process = Start-Process -FilePath (Resolve-Path out/MaineCoonPet.exe) -ArgumentList '--self-test', 'out/pet-preview.png' -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or !(Test-Path out/pet-preview.png)) { throw 'Sprite rendering self-test failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: MaineCoonPet-x64
-          path: out/MaineCoonPet.exe
+          path: |
+            out/MaineCoonPet.exe
+            out/pet-preview.png
           if-no-files-found: error
