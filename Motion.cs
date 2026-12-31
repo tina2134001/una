@@ -141,7 +141,7 @@ namespace MaineCoonPet {
     }
 
     static class MotionBaker {
-        const int N=MotionBank.Size, Small=72, Grid=13;
+        const int N=MotionBank.Size, Small=80, Grid=17;
         public static byte[] Read(Bitmap b){
             using(var copy=new Bitmap(b.Width,b.Height,PixelFormat.Format32bppArgb)){
                 using(var g=Graphics.FromImage(copy)){g.CompositingMode=CompositingMode.SourceCopy;g.DrawImageUnscaled(b,0,0);}
@@ -179,20 +179,22 @@ namespace MaineCoonPet {
         static float[] Features(Bitmap b){
             using(var small=new Bitmap(Small,Small,PixelFormat.Format32bppArgb)){
                 using(var g=Graphics.FromImage(small)){g.CompositingMode=CompositingMode.SourceCopy;g.InterpolationMode=InterpolationMode.HighQualityBicubic;g.DrawImage(b,new Rectangle(0,0,Small,Small));}
-                var raw=Read(small);var f=new float[Small*Small*2];
-                for(int i=0;i<Small*Small;i++){float a=raw[i*4+3]/255f;f[i*2]=a;f[i*2+1]=a*(0.114f*raw[i*4]+0.587f*raw[i*4+1]+0.299f*raw[i*4+2])/255f;}
+                var raw=Read(small);var f=new float[Small*Small*3];
+                for(int i=0;i<Small*Small;i++){float a=raw[i*4+3]/255f;float light=(0.114f*raw[i*4]+0.587f*raw[i*4+1]+0.299f*raw[i*4+2])/255f;
+                    f[i*3]=a;f[i*3+1]=a*light;f[i*3+2]=a*Math.Max(0,0.87f-light)*3;}
                 return f;
             }
         }
-        static float Feature(float[] a,int x,int y,int ch){return x<0||x>=Small||y<0||y>=Small?0:a[(y*Small+x)*2+ch];}
+        static float Feature(float[] a,int x,int y,int ch){return x<0||x>=Small||y<0||y>=Small?0:a[(y*Small+x)*3+ch];}
         static double Error(float[] a,float[] b,int x,int y,int dx,int dy){
             double cost=0;
-            for(int py=-3;py<=3;py+=2)for(int px=-3;px<=3;px+=2){
+            for(int py=-4;py<=4;py+=2)for(int px=-4;px<=4;px+=2){
                 float aa=Feature(a,x+px,y+py,0),ba=Feature(b,x+px+dx,y+py+dy,0);
                 float l=Feature(a,x+px,y+py,1),r=Feature(b,x+px+dx,y+py+dy,1);
-                cost+=1.65*Math.Abs(aa-ba)+Math.Abs(l-r);
+                float inkA=Feature(a,x+px,y+py,2),inkB=Feature(b,x+px+dx,y+py+dy,2);
+                cost+=1.8*Math.Abs(aa-ba)+1.8*Math.Abs(l-r)+2.4*Math.Abs(inkA-inkB);
             }
-            return cost+0.008*(dx*dx+dy*dy);
+            return cost+0.004*(dx*dx+dy*dy);
         }
         static float[] Flow(float[] a,float[] b){
             var raw=new float[Grid*Grid*2];
@@ -242,9 +244,21 @@ namespace MaineCoonPet {
                 float c0,c1,c2,alpha,d0,d1,d2,beta;
                 Sample(a,ax,ay,out c0,out c1,out c2,out alpha);
                 Sample(b,bx,by,out d0,out d1,out d2,out beta);
-                float op=alpha*(1-t)+beta*t;int k=(y*N+x)*4;
-                if(op<0.014f)continue;
-                raw[k]=B((c0*(1-t)+d0*t)/op);raw[k+1]=B((c1*(1-t)+d1*t)/op);raw[k+2]=B((c2*(1-t)+d2*t)/op);raw[k+3]=B(op*255);
+                // Move one coherent drawing through the mesh. Mix only close matching interior
+                // colors; never superimpose two different sets of facial lines, ears or paws.
+                bool useA=t<0.5f;
+                float op=useA?alpha:beta;
+                int k=(y*N+x)*4;if(op<0.014f)continue;
+                float q0=(useA?c0:d0)/op,q1=(useA?c1:d1)/op,q2=(useA?c2:d2)/op;
+                if(alpha>0.92f&&beta>0.92f){
+                    float a0=c0/alpha,a1=c1/alpha,a2=c2/alpha,b0=d0/beta,b1=d1/beta,b2=d2/beta;
+                    float diff=Math.Max(Math.Abs(a0-b0),Math.Max(Math.Abs(a1-b1),Math.Abs(a2-b2)));
+                    float blend=Math.Max(0,1-diff/12f)*0.35f;
+                    q0=q0*(1-blend)+(a0*(1-t)+b0*t)*blend;
+                    q1=q1*(1-blend)+(a1*(1-t)+b1*t)*blend;
+                    q2=q2*(1-blend)+(a2*(1-t)+b2*t)*blend;
+                }
+                raw[k]=B(q0);raw[k+1]=B(q1);raw[k+2]=B(q2);raw[k+3]=B(op*255);
             }
             var result=new Bitmap(N,N,PixelFormat.Format32bppArgb);
             var data=result.LockBits(new Rectangle(0,0,N,N),ImageLockMode.WriteOnly,PixelFormat.Format32bppArgb);
