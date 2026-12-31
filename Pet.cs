@@ -13,7 +13,7 @@ namespace MaineCoonPet {
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
         [STAThread] static void Main(string[] args) {
             if (args.Length == 2 && args[0] == "--self-test") {
-                try { using(var atlas=new SpriteAtlas()) atlas.WritePreview(args[1]); }
+                try { ChaseMotion.SelfTest(); using(var atlas=new SpriteAtlas()) atlas.WritePreview(args[1]); }
                 catch { Environment.Exit(2); }
                 return;
             }
@@ -38,11 +38,12 @@ namespace MaineCoonPet {
         public void Dispose() { Image.Dispose(); }
     }
     sealed class SpriteAtlas : IDisposable {
-        public readonly Sprite[] Frames = new Sprite[12];
+        public readonly Sprite[] Frames = new Sprite[20];
         public int CellWidth, CellHeight;
         public SpriteAtlas() {
             Load("kitten.png",4,2,0);
             Load("kitten-extra.png",2,2,8);
+            Load("kitten-motion.png",4,2,12);
         }
         void Load(string resource,int cols,int rows,int offset) {
             using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resource))
@@ -110,9 +111,9 @@ namespace MaineCoonPet {
             labels[i]=label;queue[tail++]=i;
         }
         public void WritePreview(string path) {
-            // Verify image decoding, all twelve isolated silhouettes, and alpha compositing
+            // Verify image decoding, all twenty isolated silhouettes, and alpha compositing
             // without creating a window or touching the interactive desktop.
-            using(var preview=new Bitmap(800,600,PixelFormat.Format32bppArgb)) {
+            using(var preview=new Bitmap(800,1000,PixelFormat.Format32bppArgb)) {
                 using(var g=Graphics.FromImage(preview)) {
                     g.Clear(Color.Transparent);g.InterpolationMode=InterpolationMode.HighQualityBicubic;
                     for(int i=0;i<Frames.Length;i++) {
@@ -130,10 +131,105 @@ namespace MaineCoonPet {
         public void Dispose() {foreach(var f in Frames) if(f!=null) f.Dispose();}
     }
 
+    // Time-based chase controller, independent of WinForms and the sprite renderer.
+    // No global hooks; the caller only reads the current cursor during local animation.
+    enum ChasePhase { Notice, Trot, Reach, Pause, Settle }
+    sealed class ChaseMotion {
+        public ChasePhase Phase {get;private set;}
+        public double Age {get;private set;}
+        public double Distance {get;private set;}
+        public double VX {get;private set;}
+        public double VY {get;private set;}
+        public double Speed {get{return Math.Sqrt(VX*VX+VY*VY);}}
+        public int Facing {get;private set;}
+        public bool Finished {get{return Phase==ChasePhase.Settle&&Age>=0.42;}}
+        double tx,ty,reachX,reachY;
+        int swats;
+        public static double Smooth(double x){x=Math.Max(0,Math.Min(1,x));return x*x*(3-2*x);}
+        public void Start(double cursorX,double cursorY,int dir){
+            tx=cursorX;ty=cursorY;reachX=cursorX;reachY=cursorY;
+            VX=VY=Distance=0;swats=0;Facing=dir;Enter(ChasePhase.Notice);
+        }
+        void Enter(ChasePhase next){Phase=next;Age=0;}
+        public void Finish(){if(Phase!=ChasePhase.Settle)Enter(ChasePhase.Settle);}
+        public void LimitAtBoundary(bool hitX,bool hitY){if(hitX)VX=0;if(hitY)VY=0;}
+        public void Step(double dt,double cx,double cy,double rawX,double rawY,double size,out double moveX,out double moveY){
+            dt=Math.Min(0.085,Math.Max(0,dt));Age+=dt;
+            double blend=1-Math.Exp(-dt/0.075);
+            tx+=(rawX-tx)*blend;ty+=(rawY-ty)*blend;
+            double dx=tx-cx,dy=ty-cy,d=Math.Sqrt(dx*dx+dy*dy);
+            double stop=size*0.54+14,gap=Math.Max(0,d-stop);
+            double rawD=Math.Sqrt((rawX-cx)*(rawX-cx)+(rawY-cy)*(rawY-cy));
+            double shift=Math.Sqrt((rawX-reachX)*(rawX-reachX)+(rawY-reachY)*(rawY-reachY));
+            // Hysteresis keeps the face from twitching when the pointer crosses the nose.
+            if(Phase!=ChasePhase.Settle&&Math.Abs(dx)>size*0.13)Facing=dx>0?1:-1;
+            switch(Phase){
+                case ChasePhase.Notice:
+                    if(Age>0.28)Enter(ChasePhase.Trot);
+                    break;
+                case ChasePhase.Trot:
+                    if(gap<size*0.07&&Speed<25&&rawD<stop+size*0.18){
+                        reachX=rawX;reachY=rawY;swats++;Enter(ChasePhase.Reach);
+                    }
+                    break;
+                case ChasePhase.Reach:
+                    if(rawD>stop+size*0.30&&Age>0.20){Enter(ChasePhase.Trot);}
+                    else if(Age>=0.76)Enter(ChasePhase.Pause);
+                    break;
+                case ChasePhase.Pause:
+                    if(rawD>stop+size*0.24&&Age>0.12)Enter(ChasePhase.Trot);
+                    else if(Age>=0.55){
+                        if(swats<2&&shift>size*0.11){reachX=rawX;reachY=rawY;swats++;Enter(ChasePhase.Reach);}
+                        else Enter(ChasePhase.Settle);
+                    }
+                    break;
+            }
+            double desiredX=0,desiredY=0;
+            if(Phase==ChasePhase.Trot&&d>0.001){
+                // Accelerate, then slow down as the paw approaches the pointer.
+                double vmax=Math.Max(64,Math.Min(165,size*0.78));
+                double v=Math.Min(vmax,Math.Min(gap*4.1,Math.Sqrt(2*390*gap)));
+                // Vertical travel is a little lighter than horizontal travel.
+                desiredX=dx/d*v;desiredY=dy/d*v*0.86;
+            }
+            double deltaX=desiredX-VX,deltaY=desiredY-VY,delta=Math.Sqrt(deltaX*deltaX+deltaY*deltaY);
+            double limit=(Phase==ChasePhase.Trot?390:500)*dt;
+            if(delta>limit&&delta>0){deltaX*=limit/delta;deltaY*=limit/delta;}
+            VX+=deltaX;VY+=deltaY;
+            moveX=VX*dt;moveY=VY*dt;
+            // Never coast through the target's personal-space ring when running toward it.
+            if(d>0.001){
+                double inward=(moveX*dx+moveY*dy)/d;
+                if(inward>gap){double excess=inward-gap;moveX-=dx/d*excess;moveY-=dy/d*excess;VX=moveX/Math.Max(dt,0.001);VY=moveY/Math.Max(dt,0.001);}
+            }
+            Distance+=Math.Sqrt(moveX*moveX+moveY*moveY);
+        }
+        public static void SelfTest(){
+            var m=new ChaseMotion();double x=0,y=0,dx,dy;bool reached=false,noticed=false;
+            m.Start(260,0,1);
+            for(int i=0;i<420;i++){
+                m.Step(1.0/60,x,y,260,0,184,out dx,out dy);x+=dx;y+=dy;
+                if(i<10&&Math.Abs(x)>0.01)throw new Exception("Notice phase moved");
+                if(m.Phase==ChasePhase.Notice)noticed=true;
+                if(m.Phase==ChasePhase.Reach)reached=true;
+                if(x>260-(184*0.54+14)+0.01||m.Speed>166||double.IsNaN(x))throw new Exception("Unsafe chase step");
+            }
+            if(!noticed||!reached||!m.Finished||m.Speed>0.01)throw new Exception("Chase did not settle");
+            m.Start(220,0,1);x=0;y=0;
+            for(int i=0;i<160;i++){
+                double target=i<60?220:-240;
+                m.Step(0.033,x,y,target,20,184,out dx,out dy);x+=dx;y+=dy;
+                if(Math.Abs(dx)>6||Math.Abs(dy)>6||double.IsNaN(x))throw new Exception("Abrupt chase reversal");
+            }
+            if(m.Facing!=-1)throw new Exception("Turn did not follow pointer");
+        }
+    }
+
     sealed class PetWindow : Form {
         const int WS_EX_LAYERED=0x80000, WS_EX_TOOLWINDOW=0x80, WS_EX_NOACTIVATE=0x08000000;
         readonly SpriteAtlas atlas=new SpriteAtlas();
         readonly Random random=new Random();
+        readonly ChaseMotion chase=new ChaseMotion();
         readonly Stopwatch clock=Stopwatch.StartNew();
         readonly uint ownPid=(uint)Process.GetCurrentProcess().Id;
         readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
@@ -152,6 +248,9 @@ namespace MaineCoonPet {
         double perchRatio=0.5,perchStarted;
         bool chaseEnabled=true;
         double x,y;
+        double walkDistance, lastRender, visualFacing=1, visualW,visualH;
+        Point previousCursor;
+        double cursorMovedAt=-100,mouseTravel;
         int petSize=184, dir=1;
         bool roam=true, dragging=false, moved=false, hidden=false, closing=false;
         Point pressMouse, pressWindow;
@@ -169,7 +268,7 @@ namespace MaineCoonPet {
             petIcon=MakeIcon();
             tray.Icon=petIcon; tray.Text="奶油緬因貓"; tray.ContextMenuStrip=menu; tray.Visible=true;
             tray.DoubleClick+=(s,e)=>ToggleVisibility();
-            timer.Interval=50;
+            timer.Interval=33;
             timer.Tick+=(s,e)=>Tick();
             Shown+=(s,e)=>{since=Now;until=Now+3;lastTick=Now;Render();timer.Start();};
             FormClosing+=(s,e)=>{closing=true;timer.Stop();tray.Visible=false;};
@@ -222,14 +321,14 @@ namespace MaineCoonPet {
             if(hidden){timer.Stop();Hide();}
             else {Show();lastTick=Now;Render();timer.Start();}
         }
-        void SetPose(Pose next,double duration){pose=next;since=Now;until=since+duration;Render();}
+        void SetPose(Pose next,double duration){if(next==Pose.Walk&&pose!=Pose.Walk)walkDistance=0;pose=next;since=Now;until=since+duration;Render();}
         void Pet(){
             if(hidden){ToggleVisibility();}
             lastPet=Now;LeavePerch(false);SetPose(Pose.Petting,2.8);
         }
         void Belly(){if(hidden)ToggleVisibility();LeavePerch(false);lastPet=Now;SetPose(Pose.Belly,5);}
         void TryPetHead(){
-            if(dragging||hidden||pose==Pose.Belly||pose==Pose.Perch||Now-lastPet<3)return;
+            if(dragging||hidden||pose==Pose.Belly||pose==Pose.Perch||pose==Pose.Chase||Now-lastPet<3)return;
             Point m=Cursor.Position;
             float px=m.X-(float)x,py=m.Y-(float)y;
             // The original cat faces right (or is mirrored), with ears/head in the upper forward half.
@@ -238,7 +337,7 @@ namespace MaineCoonPet {
             if(fx>=0.37&&fx<=1&&fy>=0&&fy<0.58)Pet();
         }
         void StartChase(double seconds){
-            if(hidden)ToggleVisibility();LeavePerch(false);lastChase=Now;SetPose(Pose.Chase,seconds);
+            if(hidden)ToggleVisibility();LeavePerch(false);lastChase=Now;var c=Cursor.Position;chase.Start(c.X,c.Y,dir);SetPose(Pose.Chase,seconds);
         }
         [StructLayout(LayoutKind.Sequential)] struct NativeRect {public int Left,Top,Right,Bottom;}
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
@@ -328,6 +427,11 @@ namespace MaineCoonPet {
                 if((Control.MouseButtons & MouseButtons.Left)!=0) UpdateDrag();
                 else FinishDrag();
             }
+            Point pointer=Cursor.Position;
+            double mouseDx=pointer.X-previousCursor.X,mouseDy=pointer.Y-previousCursor.Y;
+            mouseTravel=mouseTravel*Math.Exp(-dt/0.24)+Math.Sqrt(mouseDx*mouseDx+mouseDy*mouseDy);
+            if(mouseTravel>5)cursorMovedAt=now;
+            previousCursor=pointer;
             if(!dragging && !menu.Visible){
                 var foreground=GetForegroundWindow();Rectangle edge;
                 if(WindowBounds(foreground,out edge))lastWindow=foreground;
@@ -335,14 +439,15 @@ namespace MaineCoonPet {
                     if(!WindowBounds(perchWindow,out edge)||(Now-perchStarted>1.1&&foreground!=perchWindow&&foreground!=IntPtr.Zero)){LeavePerch(true);SetPose(Pose.Sit,3);}
                     else PositionPerch(edge);
                 }
-                if(chaseEnabled&&roam&&now-lastChase>13&&now-lastPet>4&&(pose==Pose.Sit||pose==Pose.Walk)){
+                if(chaseEnabled&&roam&&now-lastChase>15&&now-lastPet>4&&now-cursorMovedAt<0.25&&(pose==Pose.Sit||pose==Pose.Walk)){
                     var c=Cursor.Position;double dx=c.X-(x+SurfaceSize/2.0),dy=c.Y-(y+SurfaceSize-petSize*0.35);
                     double distance=Math.Sqrt(dx*dx+dy*dy);
-                    if(distance>petSize*0.55&&distance<petSize*1.65)StartChase(4.5);
+                    if(distance>petSize*0.72&&distance<petSize*1.75)StartChase(6.5);
                 }
             }
             if(!dragging && !menu.Visible && now>=until){
                 if(pose==Pose.Perch){LeavePerch(true);SetPose(Pose.Sit,3);}
+                else if(pose==Pose.Chase){chase.Finish();}
                 else if(pose!=Pose.Sit){SetPose(Pose.Sit,2.5+random.NextDouble()*4);}
                 else if(roam){
                     int n=random.Next(10);
@@ -353,17 +458,18 @@ namespace MaineCoonPet {
                 } else SetPose(Pose.Sit,4);
             }
             if(pose==Pose.Chase&&!dragging&&!menu.Visible){
-                var c=Cursor.Position;
                 double cx=x+SurfaceSize/2.0,cy=y+SurfaceSize-petSize*0.35;
-                double dx=c.X-cx,dy=c.Y-cy,d=Math.Sqrt(dx*dx+dy*dy);
-                if(Math.Abs(dx)>7)dir=dx<0?-1:1;
-                // Stop short of the pointer, so the miniature paw will reach without stealing clicks.
-                double stop=petSize*0.48+14;
-                if(d>stop){double step=Math.Min(d-stop,145*dt);x+=dx/d*step;y+=dy/d*step;Clamp();}
+                double dx,dy;
+                chase.Step(dt,cx,cy,pointer.X,pointer.Y,petSize,out dx,out dy);
+                dir=chase.Facing;
+                x+=dx;y+=dy;double expectedX=x,expectedY=y;Clamp();
+                chase.LimitAtBoundary(Math.Abs(x-expectedX)>0.01,Math.Abs(y-expectedY)>0.01);
+                if(chase.Finished)SetPose(Pose.Sit,3.5);
             }
             if(pose==Pose.Walk && !dragging && !menu.Visible) {
                 int z=SurfaceSize;var area=Screen.FromPoint(new Point((int)x+z/2,(int)y+z/2)).WorkingArea;
-                x+=dir*47*dt;
+                double step=47*dt*ChaseMotion.Smooth((now-since)/0.45)*ChaseMotion.Smooth((until-now)/0.45);
+                x+=dir*step;walkDistance+=step;
                 if(x<area.Left-20){x=area.Left-20;dir=1;}
                 if(x>area.Right-z+20){x=area.Right-z+20;dir=-1;}
             }
@@ -371,13 +477,21 @@ namespace MaineCoonPet {
         }
         int Frame(double elapsed) {
             switch(pose){
-                case Pose.Walk:return 1+((int)(elapsed*6.5)%3);
+                case Pose.Walk:return 12+((int)(walkDistance/(petSize*0.075))%4);
                 case Pose.Sleep:return 4;
                 case Pose.Happy:return 5;
                 case Pose.Stretch:return 6;
                 case Pose.Held:return 7;
                 case Pose.Petting:return 8;
-                case Pose.Chase:return ((int)(elapsed*4)%4==0)?1:9;
+                case Pose.Chase:
+                    switch(chase.Phase){
+                        case ChasePhase.Notice:return 16;
+                        case ChasePhase.Trot:return chase.Speed<10?16:12+((int)(chase.Distance/(petSize*0.067))%4);
+                        case ChasePhase.Reach:
+                            return chase.Age<0.12?16:chase.Age<0.30?17:chase.Age<0.48?18:chase.Age<0.64?19:16;
+                        case ChasePhase.Pause:return 16;
+                        default:return chase.Age<0.18?16:0;
+                    }
                 case Pose.Perch:return 10;
                 case Pose.Belly:return 11;
                 default:return 0;
@@ -391,15 +505,49 @@ namespace MaineCoonPet {
                 g.CompositingMode=CompositingMode.SourceCopy;g.Clear(Color.Transparent);
                 g.CompositingMode=CompositingMode.SourceOver;g.SmoothingMode=SmoothingMode.AntiAlias;
                 g.InterpolationMode=InterpolationMode.HighQualityBicubic;g.PixelOffsetMode=PixelOffsetMode.HighQuality;
-                Sprite f=atlas.Frames[Frame(elapsed)];
+                int frame=Frame(elapsed);Sprite f=atlas.Frames[frame];
                 float scale=(float)petSize/Math.Max(atlas.CellWidth,atlas.CellHeight);
-                float w=f.Bounds.Width*scale,h=f.Bounds.Height*scale;
-                if(pose==Pose.Sleep||pose==Pose.Sit||pose==Pose.Perch||pose==Pose.Petting||pose==Pose.Belly){h*=(float)(1+0.014*Math.Sin(elapsed*2.8));}
-                float bop=pose==Pose.Chase?(float)(Math.Abs(Math.Sin(elapsed*13))*4):pose==Pose.Belly?(float)(Math.Sin(elapsed*3)*2):pose==Pose.Walk?(float)(Math.Abs(Math.Sin(elapsed*10))*2.5):pose==Pose.Held?5f:0f;
-                float left=(z-w)/2,top=z-12-h-bop;
-                var target=new RectangleF(left,top,w,h);drawnCat=target;
-                if(dir<0 && pose!=Pose.Held){g.TranslateTransform(z,0);g.ScaleTransform(-1,1);}
-                g.DrawImage(f.Image,target,f.Bounds,GraphicsUnit.Pixel);
+                // Normalize the new drawing sheet as a group, preserving individual pose proportions.
+                if(frame>=12){
+                    double mean=(atlas.Frames[12].Bounds.Height+atlas.Frames[13].Bounds.Height+atlas.Frames[14].Bounds.Height+atlas.Frames[15].Bounds.Height)/4.0;
+                    double old=(atlas.Frames[1].Bounds.Height+atlas.Frames[2].Bounds.Height+atlas.Frames[3].Bounds.Height)/3.0;
+                    scale*=(float)Math.Max(0.88,Math.Min(1.22,old/Math.Max(1,mean)));
+                }else if(frame==8||frame==9||frame==11)scale*=1.11f;
+                double now=Now,rd=Math.Max(0,Math.Min(0.1,now-lastRender));lastRender=now;
+                double turn=rd*9.0;
+                if(pose==Pose.Held)visualFacing=1;
+                else visualFacing+=Math.Max(-turn,Math.Min(turn,dir-visualFacing));
+                double w=f.Bounds.Width*scale,h=f.Bounds.Height*scale;
+                bool walking=pose==Pose.Walk||(pose==Pose.Chase&&chase.Phase==ChasePhase.Trot);
+                double stride=pose==Pose.Chase?chase.Distance:walkDistance;
+                double gait=stride/(petSize*0.27)*2*Math.PI;
+                double activity=pose==Pose.Chase?Math.Min(1,chase.Speed/100):0.65;
+                double breath=pose==Pose.Sleep||pose==Pose.Perch?0.013*Math.Sin(now*2.0):0.012*Math.Sin(now*3.0);
+                double bop=0,tilt=0;
+                if(walking){bop=Math.Abs(Math.Sin(gait))*2.8*activity;h*=1+0.018*Math.Sin(gait*2)*activity;w*=1-0.009*Math.Sin(gait*2)*activity;}
+                else {
+                    h*=1+breath;
+                    if(pose==Pose.Belly){tilt=Math.Sin(now*3.2)*2.6;bop=Math.Abs(Math.Sin(now*3.2))*1.3;}
+                    if(pose==Pose.Petting){tilt=Math.Sin(now*2.7)*1.4;}
+                    if(pose==Pose.Chase&&chase.Phase==ChasePhase.Reach){
+                        double reach=Math.Sin(Math.PI*Math.Min(1,chase.Age/0.76));
+                        w*=1+reach*0.027;h*=1-reach*0.012;
+                    }
+                    if(pose==Pose.Held)bop=5;
+                }
+                // Ease silhouette dimensions across frames rather than flashing between sizes.
+                double smoothing=1-Math.Exp(-rd/0.045);
+                if(visualW==0||visualH==0||pose==Pose.Held){visualW=w;visualH=h;}
+                else{visualW+=(w-visualW)*smoothing;visualH+=(h-visualH)*smoothing;}
+                w=visualW*Math.Max(0.58,Math.Abs(visualFacing));h=visualH;
+                float left=(float)((z-w)/2),top=(float)(z-12-h-bop);
+                var target=new RectangleF(left,top,(float)w,(float)h);drawnCat=target;
+                float cx=z/2f,cy=top+(float)h*0.56f;
+                g.TranslateTransform(cx,cy);
+                if(tilt!=0)g.RotateTransform((float)tilt);
+                if(visualFacing<0&&pose!=Pose.Held)g.ScaleTransform(-1,1);
+                var local=new RectangleF(left-cx,top-cy,(float)w,(float)h);
+                g.DrawImage(f.Image,local,f.Bounds,GraphicsUnit.Pixel);
                 g.ResetTransform();
                 if(pose==Pose.Happy||pose==Pose.Petting||pose==Pose.Belly){
                     for(int i=0;i<3;i++){
