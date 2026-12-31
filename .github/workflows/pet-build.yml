@@ -8,29 +8,42 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Compile Windows desktop pet
+      - name: Compile animation baker
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
           $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-          if (!(Test-Path $csc)) { throw 'C# compiler not found' }
-          & $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /out:out/MaineCoonPet-v4.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /resource:assets/kitten.png,kitten.png /resource:assets/kitten-extra.png,kitten-extra.png /resource:assets/kitten-motion.png,kitten-motion.png /resource:assets/kitten-food.png,kitten-food.png Pet.cs
+          $resources=@('/resource:assets/kitten.png,kitten.png','/resource:assets/kitten-extra.png,kitten-extra.png','/resource:assets/kitten-motion.png,kitten-motion.png','/resource:assets/kitten-food.png,kitten-food.png','/resource:assets/kitten-transition-a.png,kitten-transition-a.png','/resource:assets/kitten-transition-b.png,kitten-transition-b.png')
+          & $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /out:out/baker.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll @resources Pet.cs Motion.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-FileHash out/MaineCoonPet-v4.exe -Algorithm SHA256 | Format-List
-      - name: Verify movement, feeding, perch timing and transparent sprite rendering
+      - name: Bake motion-compensated intermediate frames
         shell: pwsh
         run: |
-          $process = Start-Process -FilePath (Resolve-Path out/MaineCoonPet-v4.exe) -ArgumentList '--self-test', 'out/pet-preview.png' -Wait -PassThru
-          if ($process.ExitCode -ne 0 -or !(Test-Path out/pet-preview.png)) { throw 'Sprite rendering self-test failed' }
+          $process = Start-Process -FilePath (Resolve-Path out/baker.exe) -ArgumentList '--bake', 'out/motion.bin' -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or !(Test-Path out/motion.bin)) { if(Test-Path out/motion.bin.error.txt){Get-Content out/motion.bin.error.txt}; throw 'Motion bake failed' }
+          Get-Item out/motion.bin | Select-Object Length
+      - name: Compile Windows desktop pet
+        shell: pwsh
+        run: |
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          $resources=@('/resource:assets/kitten.png,kitten.png','/resource:assets/kitten-extra.png,kitten-extra.png','/resource:assets/kitten-motion.png,kitten-motion.png','/resource:assets/kitten-food.png,kitten-food.png','/resource:assets/kitten-transition-a.png,kitten-transition-a.png','/resource:assets/kitten-transition-b.png,kitten-transition-b.png','/resource:out/motion.bin,motion.bin')
+          & $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /out:out/MaineCoonPet-v5.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll @resources Pet.cs Motion.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash out/MaineCoonPet-v5.exe -Algorithm SHA256 | Format-List
+      - name: Verify pose routes, inbetweens, feeding and pursuit
+        shell: pwsh
+        run: |
+          $process = Start-Process -FilePath (Resolve-Path out/MaineCoonPet-v5.exe) -ArgumentList '--self-test', 'out/pet-preview.png' -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or !(Test-Path out/pet-preview.png)) { if(Test-Path out/pet-preview.png.error.txt){Get-Content out/pet-preview.png.error.txt}; throw 'Animation self-test failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: MaineCoonPet-v4-x64
+          name: MaineCoonPet-v5-x64
           path: |
-            out/MaineCoonPet-v4.exe
+            out/MaineCoonPet-v5.exe
             out/pet-preview.png
           if-no-files-found: error

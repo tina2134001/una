@@ -12,9 +12,13 @@ namespace MaineCoonPet {
     static class Program {
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
         [STAThread] static void Main(string[] args) {
-            if (args.Length == 2 && args[0] == "--self-test") {
-                try { ChaseMotion.SelfTest(); CompanionTiming.SelfTest(); using(var atlas=new SpriteAtlas()) atlas.WritePreview(args[1]); }
-                catch { Environment.Exit(2); }
+            if(args.Length==2&&(args[0]=="--self-test"||args[0]=="--bake")){
+                try{
+                    using(var atlas=new SpriteAtlas()){
+                        if(args[0]=="--bake"){MotionBaker.Bake(atlas,args[1]);}
+                        else {ChaseMotion.SelfTest();CompanionTiming.SelfTest();MotionGraph.SelfTest();using(var bank=new MotionBank()){bank.Validate();bank.WritePreview(args[1]);}}
+                    }
+                }catch(Exception ex){try{System.IO.File.WriteAllText(args[1]+".error.txt",ex.ToString());}catch{} Environment.Exit(2);}
                 return;
             }
             bool fresh;
@@ -38,13 +42,15 @@ namespace MaineCoonPet {
         public void Dispose() { Image.Dispose(); }
     }
     sealed class SpriteAtlas : IDisposable {
-        public readonly Sprite[] Frames = new Sprite[24];
+        public readonly Sprite[] Frames = new Sprite[40];
         public int CellWidth, CellHeight;
         public SpriteAtlas() {
             Load("kitten.png",4,2,0);
             Load("kitten-extra.png",2,2,8);
             Load("kitten-motion.png",4,2,12);
             Load("kitten-food.png",2,2,20);
+            Load("kitten-transition-a.png",4,2,24);
+            Load("kitten-transition-b.png",4,2,32);
         }
         void Load(string resource,int cols,int rows,int offset) {
             using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resource))
@@ -125,7 +131,7 @@ namespace MaineCoonPet {
         public void WritePreview(string path) {
             // Verify image decoding, all twenty-four isolated silhouettes, and alpha compositing
             // without creating a window or touching the interactive desktop.
-            using(var preview=new Bitmap(800,1200,PixelFormat.Format32bppArgb)) {
+            using(var preview=new Bitmap(800,2000,PixelFormat.Format32bppArgb)) {
                 using(var g=Graphics.FromImage(preview)) {
                     g.Clear(Color.Transparent);g.InterpolationMode=InterpolationMode.HighQualityBicubic;
                     for(int i=0;i<Frames.Length;i++) {
@@ -263,6 +269,8 @@ namespace MaineCoonPet {
     sealed class PetWindow : Form {
         const int WS_EX_LAYERED=0x80000, WS_EX_TOOLWINDOW=0x80, WS_EX_NOACTIVATE=0x08000000;
         readonly SpriteAtlas atlas=new SpriteAtlas();
+        readonly MotionBank animationBank=new MotionBank();
+        readonly AnimationPlayer player=new AnimationPlayer();
         readonly Random random=new Random();
         readonly ChaseMotion chase=new ChaseMotion();
         readonly Stopwatch clock=Stopwatch.StartNew();
@@ -281,10 +289,15 @@ namespace MaineCoonPet {
         RectangleF drawnCat;
         IntPtr perchWindow=IntPtr.Zero, lastWindow=IntPtr.Zero;
         double perchRatio=0.5,perchUntil=0,perchSeconds=CompanionTiming.DefaultPerchSeconds;
+        bool resting=false,entryPending=false,hoverEnabled=true,hoverLatch=false,wandMode=false;
+        double pendingDuration=0,hoverSince=-1;
+        ToolStripMenuItem wandItem;
+        WandWindow wand;
+        double restTargetX,restTargetY,perchInvalidSince=-1;bool restPositionReady=false;
         readonly System.Collections.Generic.List<ToolStripMenuItem> perchChoices=new System.Collections.Generic.List<ToolStripMenuItem>();
         bool chaseEnabled=true;
         double x,y;
-        double walkDistance, lastRender, visualFacing=1, visualW,visualH;
+        double walkDistance, lastRender, visualFacing=1;
         Point previousCursor;
         double cursorMovedAt=-100,mouseTravel;
         int petSize=184, dir=1;
@@ -309,7 +322,7 @@ namespace MaineCoonPet {
             Shown+=(s,e)=>{since=Now;until=Now+3;lastTick=Now;Render();timer.Start();};
             FormClosing+=(s,e)=>{closing=true;timer.Stop();tray.Visible=false;};
             MouseDown+=Pressed; MouseMove+=Moved; MouseUp+=Released;
-            MouseEnter+=(s,e)=>{TryPetHead();};
+            
         }
         protected override bool ShowWithoutActivation {get{return true;}}
         protected override CreateParams CreateParams {get{var p=base.CreateParams;p.ExStyle|=WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE;return p;}}
@@ -317,12 +330,18 @@ namespace MaineCoonPet {
         void BuildMenu() {
             menu.Items.Add("餵食  ♡",null,(s,e)=>Feed());
             menu.Items.Add("摸摸牠  ♡",null,(s,e)=>Pet());
+            var hoverItem=new ToolStripMenuItem("滑鼠靠近自動摸摸"){Checked=true,CheckOnClick=true};
+            hoverItem.CheckedChanged+=(s,e)=>{hoverEnabled=hoverItem.Checked;hoverLatch=false;hoverSince=-1;};
+            menu.Items.Add(hoverItem);
+            wandItem=new ToolStripMenuItem("逗貓棒模式"){Checked=false,CheckOnClick=true};
+            wandItem.CheckedChanged+=(s,e)=>SetWand(wandItem.Checked);
+            menu.Items.Add(wandItem);
             menu.Items.Add("翻肚肚 ♡",null,(s,e)=>Belly());
             menu.Items.Add("追滑鼠",null,(s,e)=>StartChase(8));
             var chaseItem=new ToolStripMenuItem("靠近時追滑鼠"){Checked=true,CheckOnClick=true};
             chaseItem.CheckedChanged+=(s,e)=>{chaseEnabled=chaseItem.Checked;if(!chaseEnabled&&pose==Pose.Chase)SetPose(Pose.Sit,3);};
             menu.Items.Add(chaseItem);
-            menu.Items.Add("趴在視窗邊睡覺",null,(s,e)=>{if(!TryPerch(false)){LeavePerch(true);SetPose(Pose.Sleep,12);}});
+            menu.Items.Add("趴在視窗邊睡覺",null,(s,e)=>{TryPerch(false);});
             var perchMenu=new ToolStripMenuItem("趴視窗時間");
             foreach(var choice in new[]{600.0,1800.0,double.PositiveInfinity}){
                 double seconds=choice;
@@ -330,15 +349,15 @@ namespace MaineCoonPet {
                 option.Click+=(s,e)=>{
                     perchSeconds=seconds;
                     foreach(var item in perchChoices)item.Checked=item==option;
-                    if(perchWindow!=IntPtr.Zero){perchUntil=CompanionTiming.PerchEnd(Now,perchSeconds);if(pose==Pose.Perch)until=perchUntil;}
+                    if(resting){perchUntil=CompanionTiming.PerchEnd(Now,perchSeconds);if(pose==Pose.Perch&&!entryPending)until=perchUntil;}
                 };
                 perchChoices.Add(option);perchMenu.DropDownItems.Add(option);
             }
             menu.Items.Add(perchMenu);
             menu.Items.Add("睡覺",null,(s,e)=>{LeavePerch(true);SetPose(Pose.Sleep,3600);});
-            menu.Items.Add("伸懶腰",null,(s,e)=>{LeavePerch(true);SetPose(Pose.Stretch,2.4);});
+            menu.Items.Add("伸懶腰",null,(s,e)=>{LeavePerch(false);SetPose(Pose.Stretch,2.4);});
             menu.Items.Add("走走",null,(s,e)=>{LeavePerch(true);roam=true;roamItem.Checked=true;SetPose(Pose.Walk,5);});
-            roamItem=new ToolStripMenuItem("自由活動",null,(s,e)=>{roam=!roam;roamItem.Checked=roam;if(perchWindow==IntPtr.Zero&&pose!=Pose.Feed)SetPose(Pose.Sit,3);});
+            roamItem=new ToolStripMenuItem("自由活動",null,(s,e)=>{roam=!roam;roamItem.Checked=roam;if(!resting&&pose!=Pose.Feed)SetPose(Pose.Sit,3);});
             roamItem.Checked=true;menu.Items.Add(roamItem);
             menu.Items.Add("回到桌面底部",null,(s,e)=>{LeavePerch(false);SetPose(Pose.Sit,3);var r=Screen.FromPoint(new Point((int)x+SurfaceSize/2,(int)y+SurfaceSize/2)).WorkingArea;y=r.Bottom-SurfaceSize+3;Clamp();Render();});
             var sizes=new ToolStripMenuItem("大小");
@@ -363,18 +382,39 @@ namespace MaineCoonPet {
         }
         [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
         void ResizePet(int size) {
-            double foot=y+SurfaceSize;petSize=size;Size=new Size(SurfaceSize,SurfaceSize);y=foot-SurfaceSize;Rectangle r;if(perchWindow!=IntPtr.Zero&&WindowBounds(perchWindow,out r))PositionPerch(r);else {if(perchWindow!=IntPtr.Zero){LeavePerch(false);if(pose==Pose.Perch)SetPose(Pose.Sit,3);}Clamp();}Render();
+            double foot=y+SurfaceSize;petSize=size;Size=new Size(SurfaceSize,SurfaceSize);y=foot-SurfaceSize;Rectangle r;if(resting){if(WindowBounds(perchWindow,out r))PositionPerch(r);else PositionGroundRest();}else Clamp();Render();
         }
         void ToggleVisibility(){
             hidden=!hidden;visibilityItem.Text=hidden?"顯示小貓":"隱藏小貓";
-            if(hidden){timer.Stop();Hide();}
+            if(hidden){if(wandItem!=null&&wandItem.Checked)wandItem.Checked=false;timer.Stop();Hide();}
             else {Show();lastTick=Now;Render();timer.Start();}
         }
-        void SetPose(Pose next,double duration){if(next==Pose.Walk&&pose!=Pose.Walk)walkDistance=0;pose=next;since=Now;until=since+duration;Render();}
+        void SetPose(Pose next,double duration){
+            if(next==Pose.Walk&&pose!=Pose.Walk)walkDistance=0;
+            pose=next;pendingDuration=duration;since=Now;until=double.PositiveInfinity;
+            entryPending=true;
+            player.Request(EntryFrame(next),Now,next==Pose.Held?0.085:0.19);
+            if(player.Ready)BeginAction();
+            Render();
+        }
+        int EntryFrame(Pose p){
+            switch(p){
+                case Pose.Walk:return 12;case Pose.Sleep:return 4;case Pose.Happy:return 5;
+                case Pose.Stretch:return 6;case Pose.Held:return 7;case Pose.Petting:return 8;
+                case Pose.Chase:return 16;case Pose.Perch:return 10;case Pose.Belly:return 11;
+                case Pose.Feed:return 20;default:return 0;
+            }
+        }
+        void BeginAction(){
+            entryPending=false;since=Now;until=since+pendingDuration;
+            if(pose==Pose.Walk)walkDistance=0;
+            if(pose==Pose.Chase){Point c=Cursor.Position;chase.Start(c.X,c.Y,dir);}
+            if(pose==Pose.Perch&&resting)until=perchUntil;
+        }
         void Pet(){
             if(hidden){ToggleVisibility();}
             if(pose==Pose.Feed)return;
-            lastPet=Now;SetPose(Pose.Petting,2.8);
+            lastPet=Now;hoverLatch=true;SetPose(Pose.Petting,2.8);
         }
         void Belly(){if(hidden)ToggleVisibility();if(pose==Pose.Feed)return;lastPet=Now;SetPose(Pose.Belly,5);}
         void Feed(){
@@ -383,25 +423,34 @@ namespace MaineCoonPet {
             lastPet=Now;lastChase=Now;SetPose(Pose.Feed,CompanionTiming.FeedSeconds);
         }
         void ResumeAfterInteraction(){
-            Rectangle r;
-            if(perchWindow!=IntPtr.Zero&&Now<perchUntil&&WindowBounds(perchWindow,out r)){
-                SetPose(Pose.Perch,perchUntil-Now);PositionPerch(r);
+            if(resting&&Now<perchUntil){SetPose(Pose.Perch,perchUntil-Now);}
+            else {if(resting)LeavePerch(false);SetPose(Pose.Sit,3.5);}
+        }
+        void TryPetHead(Point m,double now){
+            if(!hoverEnabled||wandMode||dragging||hidden||menu.Visible)return;
+            float px=m.X-(float)x,py=m.Y-(float)y;
+            double hx=drawnCat.Left+drawnCat.Width*(dir>=0?0.68:0.32),hy=drawnCat.Top+drawnCat.Height*0.29;
+            double d=Math.Sqrt((px-hx)*(px-hx)+(py-hy)*(py-hy));
+            double radius=Math.Max(24,petSize*0.31);
+            if(d>radius+18){hoverLatch=false;hoverSince=-1;return;}
+            if(d>radius||entryPending||pose==Pose.Feed||pose==Pose.Belly||pose==Pose.Chase||pose==Pose.Held)return;
+            if(hoverLatch||now-lastPet<2.7)return;
+            if(hoverSince<0)hoverSince=now;
+            if(now-hoverSince>=0.28){hoverSince=-1;hoverLatch=true;Pet();}
+        }
+        void SetWand(bool enabled){
+            wandMode=enabled;
+            if(enabled){
+                if(hidden)ToggleVisibility();
+                if(wand==null||wand.IsDisposed)wand=new WandWindow();
+                wand.Show();wand.Track(Cursor.Position);StartChase(120);
             }else{
-                if(perchWindow!=IntPtr.Zero)LeavePerch(true);
-                SetPose(Pose.Sit,3.5);
+                if(wand!=null)wand.Hide();
+                if(pose==Pose.Chase)SetPose(Pose.Sit,3);
             }
         }
-        void TryPetHead(){
-            if(dragging||hidden||pose==Pose.Belly||pose==Pose.Perch||pose==Pose.Chase||pose==Pose.Feed||Now-lastPet<3)return;
-            Point m=Cursor.Position;
-            float px=m.X-(float)x,py=m.Y-(float)y;
-            // The original cat faces right (or is mirrored), with ears/head in the upper forward half.
-            float fx=(px-drawnCat.Left)/Math.Max(1,drawnCat.Width),fy=(py-drawnCat.Top)/Math.Max(1,drawnCat.Height);
-            if(dir<0)fx=1-fx;
-            if(fx>=0.37&&fx<=1&&fy>=0&&fy<0.58)Pet();
-        }
         void StartChase(double seconds){
-            if(hidden)ToggleVisibility();LeavePerch(true);lastChase=Now;var c=Cursor.Position;chase.Start(c.X,c.Y,dir);SetPose(Pose.Chase,seconds);
+            if(hidden)ToggleVisibility();LeavePerch(false);lastChase=Now;var c=Cursor.Position;chase.Start(c.X,c.Y,dir);SetPose(Pose.Chase,seconds);
         }
         [StructLayout(LayoutKind.Sequential)] struct NativeRect {public int Left,Top,Right,Bottom;}
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
@@ -432,22 +481,36 @@ namespace MaineCoonPet {
         }
         bool TryPerch(bool nearOnly){
             IntPtr h=GetForegroundWindow();Rectangle r;
-            if(!WindowBounds(h,out r)){h=perchWindow!=IntPtr.Zero?perchWindow:lastWindow;if(!WindowBounds(h,out r))return false;}
+            bool found=WindowBounds(h,out r);
+            if(!found){h=perchWindow!=IntPtr.Zero?perchWindow:lastWindow;found=WindowBounds(h,out r);}
             double center=x+SurfaceSize/2.0,foot=y+SurfaceSize-12;
-            if(nearOnly&&(Math.Abs(foot-r.Top)>55||center<r.Left-30||center>r.Right+30))return false;
-            perchWindow=h;perchUntil=CompanionTiming.PerchEnd(Now,perchSeconds);perchRatio=Math.Max(0,Math.Min(1,(center-r.Left)/Math.Max(1,r.Width)));
-            SetPose(Pose.Perch,perchUntil-Now);PositionPerch(r);Render();return true;
+            if(found&&nearOnly&&(Math.Abs(foot-r.Top)>55||center<r.Left-30||center>r.Right+30))found=false;
+            if(!found&&nearOnly){
+                var area=Screen.FromPoint(new Point((int)center,(int)foot)).WorkingArea;
+                if(Math.Abs(foot-area.Bottom)>65)return false;
+            }
+            resting=true;perchInvalidSince=-1;perchWindow=found?h:IntPtr.Zero;perchUntil=CompanionTiming.PerchEnd(Now,perchSeconds);
+            restPositionReady=false;
+            if(found){perchRatio=Math.Max(0,Math.Min(1,(center-r.Left)/Math.Max(1,r.Width)));PositionPerch(r);}
+            else PositionGroundRest();
+            SetPose(Pose.Perch,perchUntil-Now);return true;
         }
         void PositionPerch(Rectangle r){
             var a=Screen.FromRectangle(r).WorkingArea;
             double margin=petSize*(pose==Pose.Feed?0.51:0.42),center=Math.Max(r.Left+margin,Math.Min(r.Right-margin,r.Left+r.Width*perchRatio));
             center=Math.Max(a.Left+margin,Math.Min(a.Right-margin,center));
             double catH=atlas.Frames[10].Bounds.Height*petSize/(double)Math.Max(atlas.CellWidth,atlas.CellHeight);
-            x=center-SurfaceSize/2.0;y=r.Top-SurfaceSize+12+(pose==Pose.Perch?catH*0.23:0);
+            restTargetX=center-SurfaceSize/2.0;restTargetY=r.Top-SurfaceSize+12+(pose==Pose.Perch?catH*0.23:0);
+            restPositionReady=true;
+        }
+        void PositionGroundRest(){
+            var area=Screen.FromPoint(new Point((int)x+SurfaceSize/2,(int)y+SurfaceSize/2)).WorkingArea;
+            restTargetX=Math.Max(area.Left-24,Math.Min(x,area.Right-SurfaceSize+24));
+            restTargetY=area.Bottom-SurfaceSize+3;restPositionReady=true;
         }
         void LeavePerch(bool down){
-            if(perchWindow==IntPtr.Zero)return;
-            perchWindow=IntPtr.Zero;perchUntil=0;
+            if(!resting)return;
+            resting=false;perchInvalidSince=-1;perchWindow=IntPtr.Zero;perchUntil=0;restPositionReady=false;
             if(down){var r=Screen.FromPoint(new Point((int)x+SurfaceSize/2,(int)y+SurfaceSize/2)).WorkingArea;y=r.Bottom-SurfaceSize+3;Clamp();}
         }
         void Pressed(object s,MouseEventArgs e) {
@@ -455,7 +518,7 @@ namespace MaineCoonPet {
             if(e.Button!=MouseButtons.Left)return;
             dragging=true;moved=false;pressMouse=Cursor.Position;pressWindow=new Point((int)x,(int)y);Capture=true;
         }
-        void Moved(object s,MouseEventArgs e){ if(dragging)UpdateDrag();else TryPetHead(); }
+        void Moved(object s,MouseEventArgs e){ if(dragging)UpdateDrag(); }
         void UpdateDrag(){
             if(!dragging)return;var now=Cursor.Position;
             int dx=now.X-pressMouse.X,dy=now.Y-pressMouse.Y;
@@ -485,6 +548,7 @@ namespace MaineCoonPet {
         void Tick(){
             if(closing||hidden)return;
             double now=Now,dt=Math.Min(0.1,Math.Max(0,now-lastTick));lastTick=now;
+            player.Advance(now);if(entryPending&&player.Ready)BeginAction();
             // A no-activate layered window can lose mouse capture on another window.
             // Poll only while the user is actively holding the cat so releasing always works.
             if(dragging){
@@ -492,6 +556,7 @@ namespace MaineCoonPet {
                 else FinishDrag();
             }
             Point pointer=Cursor.Position;
+            if(wandMode&&wand!=null)wand.Track(pointer);
             double mouseDx=pointer.X-previousCursor.X,mouseDy=pointer.Y-previousCursor.Y;
             mouseTravel=mouseTravel*Math.Exp(-dt/0.24)+Math.Sqrt(mouseDx*mouseDx+mouseDy*mouseDy);
             if(mouseTravel>5)cursorMovedAt=now;
@@ -499,21 +564,42 @@ namespace MaineCoonPet {
             if(!dragging && !menu.Visible){
                 var foreground=GetForegroundWindow();Rectangle edge;
                 if(WindowBounds(foreground,out edge))lastWindow=foreground;
-                // Keep napping on the same visible window even if another app receives focus.
-                // Close/minimize or physically removing the available ledge will release the anchor.
-                if(perchWindow!=IntPtr.Zero){
-                    if(!WindowBounds(perchWindow,out edge)||now>=perchUntil){
-                        bool sleeping=pose==Pose.Perch;LeavePerch(true);if(sleeping)SetPose(Pose.Sit,3);
-                    }else PositionPerch(edge);
+                // Focus changes never release a resting cat. If its ledge disappears,
+                // use a suitable replacement; otherwise continue the same pose on the desktop.
+                if(resting){
+                    if(now>=perchUntil){LeavePerch(false);if(pose==Pose.Perch)SetPose(Pose.Sit,3);}
+                    else{
+                        if(WindowBounds(perchWindow,out edge)){perchInvalidSince=-1;PositionPerch(edge);}
+                        else{
+                            if(perchWindow!=IntPtr.Zero){
+                                if(perchInvalidSince<0)perchInvalidSince=now;
+                                if(now-perchInvalidSince>=0.75){
+                                    if(WindowBounds(foreground,out edge)){perchWindow=foreground;perchRatio=0.5;PositionPerch(edge);}
+                                    else {perchWindow=IntPtr.Zero;PositionGroundRest();}
+                                    perchInvalidSince=-1;
+                                }
+                            }else PositionGroundRest();
+                        }
+                        if(restPositionReady){
+                            double factor=1-Math.Exp(-dt/0.12);
+                            x+=(restTargetX-x)*factor;y+=(restTargetY-y)*factor;
+                            if(Math.Abs(x-restTargetX)<0.5)x=restTargetX;if(Math.Abs(y-restTargetY)<0.5)y=restTargetY;
+                        }
+                    }
                 }
-                if(chaseEnabled&&roam&&now-lastChase>15&&now-lastPet>4&&now-cursorMovedAt<0.25&&(pose==Pose.Sit||pose==Pose.Walk)){
-                    var c=Cursor.Position;double dx=c.X-(x+SurfaceSize/2.0),dy=c.Y-(y+SurfaceSize-petSize*0.35);
+                TryPetHead(pointer,now);
+                if(wandMode){
+                    if(!entryPending&&pose!=Pose.Chase&&pose!=Pose.Feed&&now-lastChase>0.8&&
+                       (now-cursorMovedAt<0.25||Math.Abs(pointer.X-x-SurfaceSize/2)>petSize*1.3))
+                        StartChase(120);
+                }else if(!entryPending&&chaseEnabled&&roam&&now-lastChase>15&&now-lastPet>4&&now-cursorMovedAt<0.25&&(pose==Pose.Sit||pose==Pose.Walk)){
+                    double dx=pointer.X-(x+SurfaceSize/2.0),dy=pointer.Y-(y+SurfaceSize-petSize*0.35);
                     double distance=Math.Sqrt(dx*dx+dy*dy);
-                    if(distance>petSize*0.72&&distance<petSize*1.75)StartChase(6.5);
+                    if(distance>petSize*0.90&&distance<petSize*1.75)StartChase(6.5);
                 }
             }
-            if(!dragging && !menu.Visible && now>=until){
-                if(pose==Pose.Perch){LeavePerch(true);SetPose(Pose.Sit,3);}
+            if(!entryPending&&!dragging && !menu.Visible && now>=until){
+                if(pose==Pose.Perch){LeavePerch(false);SetPose(Pose.Sit,3);}
                 else if(pose==Pose.Chase){chase.Finish();}
                 else if(pose==Pose.Feed||pose==Pose.Petting||pose==Pose.Belly){ResumeAfterInteraction();}
                 else if(pose!=Pose.Sit){SetPose(Pose.Sit,2.5+random.NextDouble()*4);}
@@ -525,7 +611,7 @@ namespace MaineCoonPet {
                     else SetPose(Pose.Sit,3+random.NextDouble()*4);
                 } else SetPose(Pose.Sit,4);
             }
-            if(pose==Pose.Chase&&!dragging&&!menu.Visible){
+            if(!entryPending&&pose==Pose.Chase&&!dragging&&!menu.Visible){
                 double cx=x+SurfaceSize/2.0,cy=y+SurfaceSize-petSize*0.35;
                 double dx,dy;
                 chase.Step(dt,cx,cy,pointer.X,pointer.Y,petSize,out dx,out dy);
@@ -534,12 +620,17 @@ namespace MaineCoonPet {
                 chase.LimitAtBoundary(Math.Abs(x-expectedX)>0.01,Math.Abs(y-expectedY)>0.01);
                 if(chase.Finished)SetPose(Pose.Sit,3.5);
             }
-            if(pose==Pose.Walk && !dragging && !menu.Visible) {
+            if(!entryPending&&pose==Pose.Walk && !dragging && !menu.Visible) {
                 int z=SurfaceSize;var area=Screen.FromPoint(new Point((int)x+z/2,(int)y+z/2)).WorkingArea;
                 double step=47*dt*ChaseMotion.Smooth((now-since)/0.45)*ChaseMotion.Smooth((until-now)/0.45);
                 x+=dir*step;walkDistance+=step;
                 if(x<area.Left-20){x=area.Left-20;dir=1;}
                 if(x>area.Right-z+20){x=area.Right-z+20;dir=-1;}
+            }
+            if(!entryPending){
+                int desired=Frame(Math.Max(0,Now-since));
+                double speed=pose==Pose.Walk||pose==Pose.Chase?0.09:pose==Pose.Feed?0.13:0.15;
+                player.Request(desired,Now,speed);
             }
             Render();
         }
@@ -574,55 +665,39 @@ namespace MaineCoonPet {
                 g.CompositingMode=CompositingMode.SourceCopy;g.Clear(Color.Transparent);
                 g.CompositingMode=CompositingMode.SourceOver;g.SmoothingMode=SmoothingMode.AntiAlias;
                 g.InterpolationMode=InterpolationMode.HighQualityBicubic;g.PixelOffsetMode=PixelOffsetMode.HighQuality;
-                int frame=Frame(elapsed);Sprite f=atlas.Frames[frame];
-                float scale=(float)petSize/Math.Max(atlas.CellWidth,atlas.CellHeight);
-                // Normalize the new drawing sheet as a group, preserving individual pose proportions.
-                if(frame>=20){
-                    double max=0;for(int i=20;i<24;i++)max=Math.Max(max,atlas.Frames[i].Bounds.Width);
-                    scale*=(float)Math.Min(1.16,(petSize+32)/(Math.Max(1,max)*scale));
-                }else if(frame>=12){
-                    double mean=(atlas.Frames[12].Bounds.Height+atlas.Frames[13].Bounds.Height+atlas.Frames[14].Bounds.Height+atlas.Frames[15].Bounds.Height)/4.0;
-                    double old=(atlas.Frames[1].Bounds.Height+atlas.Frames[2].Bounds.Height+atlas.Frames[3].Bounds.Height)/3.0;
-                    scale*=(float)Math.Max(0.88,Math.Min(1.22,old/Math.Max(1,mean)));
-                }else if(frame==8||frame==9||frame==11)scale*=1.11f;
                 double now=Now,rd=Math.Max(0,Math.Min(0.1,now-lastRender));lastRender=now;
-                double turn=rd*9.0;
-                if(pose==Pose.Held)visualFacing=1;
+                player.Advance(now);
+                var image=animationBank.Get(player.From,player.To,player.Progress(now));
+                double turn=rd*7.5;
+                if(pose==Pose.Held)visualFacing+=Math.Max(-turn,Math.Min(turn,1-visualFacing));
                 else visualFacing+=Math.Max(-turn,Math.Min(turn,dir-visualFacing));
-                double w=f.Bounds.Width*scale,h=f.Bounds.Height*scale;
-                bool walking=pose==Pose.Walk||(pose==Pose.Chase&&chase.Phase==ChasePhase.Trot);
+                bool walking=!entryPending&&(pose==Pose.Walk||(pose==Pose.Chase&&chase.Phase==ChasePhase.Trot));
                 double stride=pose==Pose.Chase?chase.Distance:walkDistance;
                 double gait=stride/(petSize*0.27)*2*Math.PI;
                 double activity=pose==Pose.Chase?Math.Min(1,chase.Speed/100):0.65;
-                double breath=pose==Pose.Sleep||pose==Pose.Perch?0.013*Math.Sin(now*2.0):0.012*Math.Sin(now*3.0);
-                double bop=0,tilt=0;
-                if(walking){bop=Math.Abs(Math.Sin(gait))*2.8*activity;h*=1+0.018*Math.Sin(gait*2)*activity;w*=1-0.009*Math.Sin(gait*2)*activity;}
-                else {
-                    h*=1+breath;
-                    if(pose==Pose.Belly){tilt=Math.Sin(now*3.2)*2.6;bop=Math.Abs(Math.Sin(now*3.2))*1.3;}
-                    if(pose==Pose.Petting){tilt=Math.Sin(now*2.7)*1.4;}
-                    if(pose==Pose.Feed&&elapsed>=0.70&&elapsed<5.0)h*=1+0.006*Math.Sin(elapsed*13);
-                    if(pose==Pose.Chase&&chase.Phase==ChasePhase.Reach){
-                        double reach=Math.Sin(Math.PI*Math.Min(1,chase.Age/0.76));
-                        w*=1+reach*0.027;h*=1-reach*0.012;
-                    }
-                    if(pose==Pose.Held)bop=5;
+                double breath=pose==Pose.Sleep||pose==Pose.Perch?0.010*Math.Sin(now*2.0):0.009*Math.Sin(now*3.0);
+                double sy=1+breath,sx=1,bop=0,tilt=0;
+                if(walking){bop=Math.Abs(Math.Sin(gait))*2.0*activity;sy*=1+0.012*Math.Sin(gait*2)*activity;}
+                if(!entryPending){
+                    if(pose==Pose.Belly)tilt=Math.Sin(now*3.1)*1.8;
+                    if(pose==Pose.Petting)tilt=Math.Sin(now*2.5)*1.1;
+                    if(pose==Pose.Feed&&elapsed>=0.70&&elapsed<5.0)sy*=1+0.004*Math.Sin(elapsed*13);
+                    if(pose==Pose.Held)bop=4;
                 }
-                // Ease silhouette dimensions across frames rather than flashing between sizes.
-                double smoothing=1-Math.Exp(-rd/0.045);
-                if(visualW==0||visualH==0||pose==Pose.Held){visualW=w;visualH=h;}
-                else{visualW+=(w-visualW)*smoothing;visualH+=(h-visualH)*smoothing;}
-                w=visualW*Math.Max(0.58,Math.Abs(visualFacing));h=visualH;
-                float left=(float)((z-w)/2),top=(float)(z-12-h-bop);
-                var target=new RectangleF(left,top,(float)w,(float)h);drawnCat=target;
-                float cx=z/2f,cy=top+(float)h*0.56f;
+                // All baked frames share one foot anchor and one canvas; avoid bounding-box jumps.
+                float stageW=(float)(petSize*sx*Math.Max(0.62,Math.Abs(visualFacing))),stageH=(float)(petSize*sy);
+                float stageX=(z-stageW)/2,stageY=z-12-stageH+(stageH*8/MotionBank.Size)-(float)bop;
+                var bounds=image.Bounds;float u=stageW/MotionBank.Size,v=stageH/MotionBank.Size;
+                float catLeft=visualFacing<0?stageX+(MotionBank.Size-bounds.Right)*u:stageX+bounds.Left*u;
+                float top=stageY+bounds.Top*v;
+                drawnCat=new RectangleF(catLeft,top,bounds.Width*u,bounds.Height*v);
+                float cx=z/2f,cy=stageY+stageH*0.88f;
                 g.TranslateTransform(cx,cy);
                 if(tilt!=0)g.RotateTransform((float)tilt);
-                if(visualFacing<0&&pose!=Pose.Held)g.ScaleTransform(-1,1);
-                var local=new RectangleF(left-cx,top-cy,(float)w,(float)h);
-                g.DrawImage(f.Image,local,f.Bounds,GraphicsUnit.Pixel);
+                if(visualFacing<0)g.ScaleTransform(-1,1);
+                g.DrawImage(image.Bitmap,new RectangleF(stageX-cx,stageY-cy,stageW,stageH));
                 g.ResetTransform();
-                if(pose==Pose.Happy||pose==Pose.Petting||pose==Pose.Belly||(pose==Pose.Feed&&CompanionTiming.Satisfied(elapsed))){
+                if(!entryPending&&(pose==Pose.Happy||pose==Pose.Petting||pose==Pose.Belly||(pose==Pose.Feed&&CompanionTiming.Satisfied(elapsed)))){
                     for(int i=0;i<3;i++){
                         float a=(float)((elapsed+i*0.32)%1.6/1.6);
                         float hx=z*0.52f+i*17+(float)Math.Sin(a*6+i)*5,hy=Math.Max(15,top-5)-a*26;
@@ -631,8 +706,8 @@ namespace MaineCoonPet {
                     if(pose==Pose.Feed)Bubble(g,"吃飽飽 ♡",Math.Max(0,top-29),z);
                     else if(elapsed<1.8) Bubble(g,pose==Pose.Belly?"呼嚕 ♡":"喵～",Math.Max(0,top-29),z);
                 }
-                if(pose==Pose.Feed&&elapsed<1.1)Bubble(g,"開飯啦！",Math.Max(0,top-29),z);
-                if(pose==Pose.Sleep||pose==Pose.Perch){
+                if(!entryPending&&pose==Pose.Feed&&elapsed<1.1)Bubble(g,"開飯啦！",Math.Max(0,top-29),z);
+                if(!entryPending&&(pose==Pose.Sleep||pose==Pose.Perch)){
                     for(int i=0;i<3;i++) using(var brush=new SolidBrush(Color.FromArgb(170-i*20,171,137,165))){
                         float a=(float)((elapsed*0.7+i*0.35)%1.0);
                         g.DrawString("z",sleepFont,brush,z*0.61f+i*11,Math.Max(4,top-12-i*9-a*9));
@@ -662,9 +737,44 @@ namespace MaineCoonPet {
             }
         }
         protected override void Dispose(bool disposing){
-            if(disposing){closing=true;timer.Stop();timer.Dispose();tray.Visible=false;tray.Dispose();menu.Dispose();if(buffer!=null)buffer.Dispose();atlas.Dispose();speechFont.Dispose();sleepFont.Dispose();if(petIcon!=null)petIcon.Dispose();}
+            if(disposing){closing=true;timer.Stop();timer.Dispose();tray.Visible=false;tray.Dispose();menu.Dispose();if(buffer!=null)buffer.Dispose();atlas.Dispose();animationBank.Dispose();if(wand!=null)wand.Dispose();speechFont.Dispose();sleepFont.Dispose();if(petIcon!=null)petIcon.Dispose();}
             base.Dispose(disposing);
         }
+    }
+
+    sealed class WandWindow : Form {
+        LayerBuffer canvas;
+        public WandWindow(){
+            FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;TopMost=true;
+            StartPosition=FormStartPosition.Manual;Size=new Size(74,74);
+        }
+        protected override bool ShowWithoutActivation{get{return true;}}
+        protected override CreateParams CreateParams{get{var p=base.CreateParams;p.ExStyle|=0x80000|0x80|0x08000000|0x20;return p;}}
+        public void Track(Point cursor){
+            if(!IsHandleCreated||!Visible)return;
+            if(canvas==null){
+                canvas=new LayerBuffer(74);
+                using(var g=Graphics.FromImage(canvas.Bitmap)){
+                    g.CompositingMode=CompositingMode.SourceCopy;g.Clear(Color.Transparent);
+                    g.CompositingMode=CompositingMode.SourceOver;g.SmoothingMode=SmoothingMode.AntiAlias;
+                    using(var line=new Pen(Color.FromArgb(245,162,115,115),4.4f)){line.StartCap=line.EndCap=LineCap.Round;g.DrawLine(line,57,64,24,17);}
+                    using(var shine=new Pen(Color.FromArgb(240,255,225,207),2.0f)){shine.StartCap=shine.EndCap=LineCap.Round;g.DrawLine(shine,56,62,24,17);}
+                    using(var stringPen=new Pen(Color.FromArgb(235,139,119,116),1.5f))g.DrawBezier(stringPen,24,17,11,15,12,35,8,39);
+                    using(var feather=new GraphicsPath()){
+                        feather.AddBezier(8,39,-3,30,3,19,12,27);feather.AddBezier(12,27,19,33,16,43,8,39);feather.CloseFigure();
+                        using(var fill=new SolidBrush(Color.FromArgb(245,242,159,177)))g.FillPath(fill,feather);
+                        using(var pen=new Pen(Color.FromArgb(240,192,113,145),1.2f))g.DrawPath(pen,feather);
+                    }
+                    using(var feather=new GraphicsPath()){
+                        feather.AddBezier(9,39,18,26,28,33,23,42);feather.AddBezier(23,42,16,50,11,45,9,39);feather.CloseFigure();
+                        using(var fill=new SolidBrush(Color.FromArgb(245,151,208,194)))g.FillPath(fill,feather);
+                        using(var pen=new Pen(Color.FromArgb(240,103,159,153),1.2f))g.DrawPath(pen,feather);
+                    }
+                }
+            }
+            canvas.Present(Handle,cursor.X+4,cursor.Y-43);
+        }
+        protected override void Dispose(bool disposing){if(disposing&&canvas!=null)canvas.Dispose();base.Dispose(disposing);}
     }
 
     sealed class LayerBuffer : IDisposable {
